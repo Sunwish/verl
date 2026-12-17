@@ -18,6 +18,7 @@ import logging
 import os
 import warnings
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Callable, Generator, Optional
 
 import torch
@@ -80,6 +81,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         hf_export_dtype: Optional dtype the forward computes parameters in (the mixed-precision param_dtype).
             fp32 parameters are exported in this dtype; buffers and parameters of modules excluded from mixed
             precision keep their dtype, as the forward uses them unconverted.
+        hf_mxfp8_model_path: Model directory supplying the ModelSlim description for an optional MXFP8 HF export.
     """
 
     def __init__(
@@ -94,6 +96,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             Callable[[], tuple[Generator[tuple[str, torch.Tensor], None, None], Optional[dict]]]
         ] = None,
         hf_export_dtype: Optional[torch.dtype] = None,
+        hf_mxfp8_model_path: Optional[str] = None,
         **kwargs,
     ):
         if processing_class is None and "tokenizer" in kwargs:
@@ -114,6 +117,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             raise ValueError("Saving 'hf_model' requires `per_tensor_param_fn` to stream the full HF weights.")
         self.per_tensor_param_fn = per_tensor_param_fn
         self.hf_export_dtype = hf_export_dtype
+        self.hf_export_quantizer = None
+        if self.should_save_hf_model and hf_mxfp8_model_path is not None:
+            from verl.utils.qat.ascend_modelslim import ModelSlimMxfp8WeightExporter
+
+            self.hf_export_quantizer = ModelSlimMxfp8WeightExporter.from_model_path(hf_mxfp8_model_path)
 
     def _to_export_names(self, unwrap_model: torch.nn.Module, names) -> set[str]:
         """Map module FQNs to the HF names ``per_tensor_param_fn`` yields."""
@@ -142,6 +150,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         memory can be exported. fp32 parameters are narrowed to ``hf_export_dtype``.
         """
         per_tensor_param, _ = self.per_tensor_param_fn()
+        if self.rank == 0 and self.hf_export_quantizer is not None:
+            per_tensor_param = self.hf_export_quantizer(per_tensor_param)
         unwrap_model = getattr(self.model, "_fsdp_wrapped_module", self.model)
         tied_aliases = self._get_tied_alias_names(unwrap_model) if self.rank == 0 else set()
         preserved_names = self._get_dtype_preserved_names(unwrap_model) if self.rank == 0 else set()
@@ -181,6 +191,15 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             file_name = f"model-{i:05d}-of-{len(tmp_shards):05d}.safetensors"
             os.replace(tmp_path, os.path.join(hf_local_path, file_name))
             weight_map.update(dict.fromkeys(names, file_name))
+        description_path = Path(hf_local_path) / "quant_model_description.json"
+        if self.hf_export_quantizer is None:
+            # vLLM-Ascend detects ModelSlim by filename when reopening this directory.
+            description_path.unlink(missing_ok=True)
+        else:
+            tmp_description = description_path.with_suffix(".json.tmp")
+            description = json.dumps(self.hf_export_quantizer.quant_description, indent=2)
+            tmp_description.write_text(description, encoding="utf-8")
+            tmp_description.replace(description_path)
         with open(os.path.join(hf_local_path, "model.safetensors.index.json"), "w") as f:
             json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, f, indent=2)
         log_with_rank(

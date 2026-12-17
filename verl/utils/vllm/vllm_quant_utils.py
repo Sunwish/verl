@@ -24,7 +24,8 @@ The layout surgery each quantization scheme needs is delegated to a sibling
 module: ``vllm_fp8_utils`` for ``Fp8LinearMethod`` / ``Fp8MoEMethod``, and
 ``vllm_fp4_utils`` for ``Mxfp4MoEMethod``. Each exposes a stage/process pair
 that returns an empty result when the model has no layer it owns, so the
-dispatch below stays unconditional.
+dispatch below stays unconditional. Ascend ModelSlim layouts use their native
+restore/process hooks below.
 """
 
 import importlib.metadata
@@ -136,10 +137,22 @@ def is_quantized_model(vllm_config):
     if hasattr(vllm_config, "quant_config"):
         if isinstance(vllm_config.quant_config, Fp8Config):
             return True
+        elif is_vllm_ascend_mx_quant(vllm_config.quant_config):
+            return True
         elif is_compressed_tensors_model(vllm_config):
             return True
 
     return False
+
+
+def is_vllm_ascend_mx_quant(quant_config):
+    try:
+        from vllm_ascend.quantization import AscendModelSlimConfig
+    except ImportError:
+        return False
+    if not isinstance(quant_config, AscendModelSlimConfig):
+        return False
+    return "W8A8_MXFP8" in quant_config.quant_description.values()
 
 
 def is_compressed_tensors_model(vllm_config) -> bool:
@@ -208,6 +221,27 @@ def refresh_rocm_attention_weight_caches(model):
             module._dsv4_wo_a_bf16 = live
 
 
+def restore_mxfp8_weights_for_loading(model):
+    for _, module in model.named_modules():
+        if not hasattr(module, "_mxfp8_transformed"):
+            continue
+        method = getattr(module, "quant_method", None)
+        scheme = getattr(method, "quant_method", None)
+        restore = getattr(scheme, "restore_weights_for_rl_loading", None)
+        if restore is not None:
+            restore(module)
+
+
+def apply_mxfp8_transformation_after_loading(model):
+    for _, module in model.named_modules():
+        if not hasattr(module, "_mxfp8_original_shapes"):
+            continue
+        method = getattr(module, "quant_method", None)
+        process = getattr(method, "process_weights_after_loading", None)
+        if process is not None:
+            process(module)
+
+
 def prepare_quanted_weights_for_loading(model):
     """Restore quantized params to the layout their ``weight_loader`` expects.
 
@@ -218,6 +252,7 @@ def prepare_quanted_weights_for_loading(model):
     so this is safe to call for any quantization scheme. The returned value is
     opaque reload state for the paired call.
     """
+    restore_mxfp8_weights_for_loading(model)
     reload_state: dict[str, Any] = {
         "fp8_layers": stage_fp8_params_for_loading(model),
         "mxfp4_moe_modules": stage_mxfp4_moe_params_for_loading(model),
@@ -231,6 +266,7 @@ def prepare_quanted_weights_for_loading(model):
 
 def process_quanted_weights_after_loading(model, reload_state):
     """Re-apply the inference layout undone by ``prepare_quanted_weights_for_loading``."""
+    apply_mxfp8_transformation_after_loading(model)
     reload_state = reload_state or {}
     process_fp8_weights_after_loading(reload_state.get("fp8_layers") or [])
     process_mxfp4_moe_weights_after_loading(reload_state.get("mxfp4_moe_modules") or [])
@@ -244,6 +280,51 @@ def process_quanted_weights_after_loading(model, reload_state):
     # Last: the rebuild reads ``wo_a``, which is only back in its inference
     # layout once the staged FP8 params above have been reinstated.
     refresh_rocm_attention_weight_caches(model)
+    refresh_ascend_gdn_conv_weights(model)
+
+
+def refresh_ascend_gdn_conv_weights(model):
+    """Repack the GDN conv kernel-layout buffers after every refit.
+
+    ``load_format="dummy"`` fills every persistent tensor -- including the
+    vllm-ascend GDN derived buffer ``ascend_conv1d_weight`` -- with random
+    values. A refit rewrites the source parameters and reprocesses the
+    quantized modules listed above, but the GDN conv is an unquantized
+    layer: no refit step fires its packing hook, so the packed buffer keeps
+    the dummy values and prefill/decode consume them (gdn.py reads the
+    packed weight in every conv call). A native load stays correct only
+    because the initial model-wide processing runs the wrapped hook.
+    Refresh the pack from the already-loaded source weights here so every
+    sync wave ends with real packed conv weights.
+
+    GDN-REPACK: opt-out with ``VERL_GDN_REPACK=0``.
+    """
+    import os as _os
+    if _os.environ.get("VERL_GDN_REPACK", "1") == "0":
+        return
+    refreshed = 0
+    for module in model.modules():
+        pack = getattr(module, "_pack_conv_weights", None)
+        if pack is None:
+            continue
+        try:
+            pack()
+            refreshed += 1
+        except Exception as e:
+            logger.warning("[GDN-REPACK] %s repack failed: %s: %s",
+                           type(module).__name__, type(e).__name__,
+                           str(e)[:160])
+    if refreshed:
+        logger.info("[GDN-REPACK] refreshed %d GDN conv packs", refreshed)
+        return
+    # Negative sentinel: packed buffers exist but no hook matched. Loud,
+    # not silent -- a vllm-ascend version mismatch must not pass quietly.
+    packed = sum(1 for _n, _p in model.named_parameters()
+                 if _n.endswith("ascend_conv1d_weight"))
+    if packed:
+        logger.warning("[GDN-REPACK] %d packed conv buffers present but no "
+                       "_pack_conv_weights hook matched -- version mismatch? "
+                       "packs NOT refreshed", packed)
 
 
 def reset_uncalibrated_kv_cache_scales(model):
@@ -275,6 +356,36 @@ def reset_uncalibrated_kv_cache_scales(model):
             set_default_quant_scales(module, register_buffer=False)
 
 
+def translate_weight_names_for_vllm(weights, model):
+    """Map HF-checkpoint weight names to the vLLM module tree before loading.
+
+    vLLM VLM wrappers (e.g. Qwen3.5, Qwen2.5-VL) register the language model
+    under a vLLM-side prefix (``language_model.*``) while the RL actor state
+    dict uses HF names (``model.language_model.*``). The models expose the
+    mapping via ``hf_to_vllm_mapper``; without applying it here, every weight
+    lookup in ``get_module_from_param_name``/``model.load_weights`` fails and
+    the engine silently keeps its initial (dummy) weights.
+
+    Weights mapped to ``None`` are ignored by vLLM and dropped.
+
+    Ported from an earlier validated stack.
+    """
+    mapper = getattr(model, "hf_to_vllm_mapper", None)
+    if mapper is None or not hasattr(mapper, "_map_name"):
+        for name, tensor in weights:
+            yield name, tensor
+        return
+    # Stacked Q/K/V names also carry shard_id metadata. _map_name alone
+    # discards it and makes an individual Q tensor look like a fused QKV tensor.
+    if callable(getattr(mapper, "apply", None)):
+        yield from mapper.apply(weights)
+        return
+    for name, tensor in weights:
+        mapped_name = mapper._map_name(name)
+        if mapped_name is not None:
+            yield mapped_name, tensor
+
+
 def load_quanted_weights(weights, model_runner, is_drafter=False):
     if is_drafter:
         drafter = getattr(model_runner, "drafter", None)
@@ -286,6 +397,7 @@ def load_quanted_weights(weights, model_runner, is_drafter=False):
     else:
         model = model_runner.model
     weights = list(weights)
+    weights = list(translate_weight_names_for_vllm(weights, model))
 
     # Monkey patch the param class to their subclass, as certain models
     # will check the param type to call the proper weightloader

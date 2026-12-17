@@ -32,6 +32,9 @@ forward_prefetch: False
 # model dtype of fsdp
 model_dtype: fp32
 
+# Export the optional hf_model checkpoint using the input model's Ascend ModelSlim MXFP8 description.
+hf_export_mxfp8: false
+
 # Whether to use original parameters in fsdp. Only avaiable in fsdp1
 use_orig_params: false
 

@@ -296,6 +296,7 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024
     turbo_config: dict[str, Any] = field(default_factory=dict)
+    hf_export_mxfp8: bool = False
 
     def __post_init__(self):
         super().__post_init__()

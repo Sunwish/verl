@@ -171,6 +171,9 @@ class FSDPEngine(BaseEngine):
         self._autocast_dtype = torch.bfloat16
         self.scaler = None
 
+        # Trainer-side rollout weight quantizer, set via set_rollout_weight_quantizer.
+        self._rollout_weight_quantizer = None
+
         if self.engine_config.entropy_from_logits_with_chunking:
             entropy_from_logits = verl_F.entropy_from_logits_with_chunking
         else:
@@ -219,6 +222,9 @@ class FSDPEngine(BaseEngine):
             trust_remote_code=self.model_config.trust_remote_code,
             per_tensor_param_fn=self._get_hf_export_per_tensor_param,
             hf_export_dtype=self._autocast_dtype,
+            hf_mxfp8_model_path=(
+                self.model_config.local_path if getattr(self.engine_config, "hf_export_mxfp8", False) else None
+            ),
         )
 
         self.to(
@@ -911,7 +917,7 @@ class FSDPEngine(BaseEngine):
         gen, _ = self.get_per_tensor_param_shard()
         return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
 
-    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, *, quantize_for_rollout=True, **kwargs):
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
@@ -972,8 +978,23 @@ class FSDPEngine(BaseEngine):
             )
             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
+        if (
+            quantize_for_rollout
+            and self._rollout_weight_quantizer is not None
+            and not (peft_config is not None and base_sync_done)
+        ):
+            # Skip the adapter-only LoRA stream: adapters stay in high precision.
+            refresh_scales = getattr(self._rollout_weight_quantizer, "refresh_input_global_scales", None)
+            if refresh_scales is not None:
+                refresh_scales(self.module)
+            per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
+
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
+
+    def set_rollout_weight_quantizer(self, quantizer) -> None:
+        """See :meth:`BaseEngine.set_rollout_weight_quantizer`."""
+        self._rollout_weight_quantizer = quantizer
 
     def _merged_lora_per_tensor_param(self):
         """Stream merged (base + LoRA) weights for rollout weight sync.
@@ -1010,7 +1031,7 @@ class FSDPEngine(BaseEngine):
         """Full HF-format weights for the checkpoint 'hf_model' export, with LoRA adapters merged."""
         if self._is_lora:
             return self._merged_lora_per_tensor_param(), None
-        return self.get_per_tensor_param()
+        return self.get_per_tensor_param(quantize_for_rollout=False)
 
     def disable_adapter(self) -> ContextManager:
         return self.module.disable_adapter()
